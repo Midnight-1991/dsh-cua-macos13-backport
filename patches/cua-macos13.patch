@@ -1,0 +1,302 @@
+--- a/Package.swift
++++ b/Package.swift
+@@ -3,11 +3,11 @@
+ 
+ let package = Package(
+     name: "DSHCUANative",
+-    platforms: [.macOS(.v14)],
++    platforms: [.macOS(.v13)],
+     products: [.executable(name: "dsh-cua-native", targets: ["CuaNative"])],
+     targets: [
+         .executableTarget(name: "CuaNative"),
+         .testTarget(name: "CuaNativeTests", dependencies: ["CuaNative"], path: "tests/swift"),
+     ],
+-    swiftLanguageModes: [.v6]
++    swiftLanguageModes: [.v5]
+ )
+--- a/Info.plist
++++ b/Info.plist
+@@ -17,7 +17,7 @@
+     <key>CFBundleVersion</key>
+     <string>1</string>
+     <key>LSMinimumSystemVersion</key>
+-    <string>14.0</string>
++    <string>13.0</string>
+     <key>LSUIElement</key>
+     <true/>
+ </dict>
+--- a/Sources/CuaNative/AXWorker.swift
++++ b/Sources/CuaNative/AXWorker.swift
+@@ -2,16 +2,6 @@
+ import Foundation
+ import Dispatch
+ import ApplicationServices
+-
+-final class NativeSerialExecutor: SerialExecutor {
+-    private let queue = DispatchQueue(label: "dsh.cua.ax")
+-    func enqueue(_ job: consuming ExecutorJob) {
+-        let unowned = UnownedJob(job)
+-        let executor = asUnownedSerialExecutor()
+-        queue.async { unowned.runSynchronously(on: executor) }
+-    }
+-    func checkIsolated() { dispatchPrecondition(condition: .onQueue(queue)) }
+-}
+ 
+ struct SnapshotScope: Hashable { let appHandle: String; let windowID: UInt32? }
+ struct NativeSnapshot {
+@@ -84,8 +74,6 @@
+ enum DriverOutcome: Sendable { case result(JSONValue), capture(CaptureTarget), foreground(ForegroundPlan), launch(ApplicationLaunch), paste(PastePlan), mouseMove(WindowRoute, WindowPoint), systemButtonDown(WindowRoute, CGMouseButton) }
+ 
+ actor AXWorker {
+-    nonisolated let executor = NativeSerialExecutor()
+-    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+     private let namespace = UUID().uuidString
+     private var generation: UInt64 = 0
+     private var targets: [String: ApplicationTarget] = [:]
+--- a/Sources/CuaNative/ExternalInputMonitor.swift
++++ b/Sources/CuaNative/ExternalInputMonitor.swift
+@@ -3,6 +3,12 @@
+ import CoreGraphics
+ import Foundation
+ 
++private struct ExternalInputDelivery: @unchecked Sendable {
++    let type: CGEventType
++    let event: CGEvent
++    let monitor: Unmanaged<ExternalInputMonitor>
++}
++
+ @MainActor final class ExternalInputMonitor {
+     private let activity: RecentActivity
+     private let ownerOfWindow: (UInt32) -> Int32?
+@@ -29,9 +35,12 @@
+         guard let created = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap,
+             options: .listenOnly, eventsOfInterest: mask, callback: { _, type, event, info in
+                 guard let info else { return Unmanaged.passUnretained(event) }
+-                MainActor.assumeIsolated {
+-                    let monitor = Unmanaged<ExternalInputMonitor>.fromOpaque(info).takeUnretainedValue()
+-                    monitor.receive(type, event: event)
++                // macOS 13 backport: MainActor.assumeIsolated is macOS 14-only. The tap source is
++                // installed on the main run loop; deliver the immutable event to the main actor.
++                let delivery = ExternalInputDelivery(type: type, event: event,
++                    monitor: Unmanaged<ExternalInputMonitor>.fromOpaque(info))
++                Task { @MainActor in
++                    delivery.monitor.takeUnretainedValue().receive(delivery.type, event: delivery.event)
+                 }
+                 return Unmanaged.passUnretained(event)
+             }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
+--- a/Sources/CuaNative/PermissionGuide.swift
++++ b/Sources/CuaNative/PermissionGuide.swift
+@@ -80,32 +80,41 @@
+     }
+ }
+ 
+-/// Coalesces pointer drags delivered to the pinned Settings window on the guide's display clock.
++/// Coalesces pointer drags delivered to the pinned Settings window on a 60 Hz main-run-loop timer.
+ @MainActor final class PermissionGuideWindowFollow: NSObject {
+     let windowID: CGWindowID
+     private(set) var isDragging = false
+     private let align: () -> Void
+-    private var link: CADisplayLink?
++    private var timer: Timer?
+     private var monitor: Any?
+ 
+     init(windowID: CGWindowID, panel: NSPanel, align: @escaping () -> Void) {
+         self.windowID = windowID
+         self.align = align
+         super.init()
+-        let link = panel.displayLink(target: self, selector: #selector(displayFrame))
+-        link.isPaused = true
+-        link.add(to: .main, forMode: .common)
+-        self.link = link
++        // macOS 13 backport: NSView.displayLink(target:selector:) is macOS 14-only. The guide merely
++        // coalesces drag notifications, so a main-run-loop Timer at display rate is sufficient here.
+         monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+             self?.receive(event.type, windowNumber: event.windowNumber)
+         }
++    }
++
++    private func startTimer() {
++        guard timer == nil else { return }
++        let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(displayFrame), userInfo: nil, repeats: true)
++        RunLoop.main.add(timer, forMode: .common)
++        self.timer = timer
++    }
++
++    private func stopTimer() {
++        timer?.invalidate()
++        timer = nil
+     }
+ 
+     func receive(_ type: NSEvent.EventType, windowNumber: Int) {
+-        guard let link else { return }
+         if type == .leftMouseDragged && windowNumber == Int(windowID) {
+             isDragging = true
+-            link.isPaused = false
++            startTimer()
+         } else if type == .leftMouseUp {
+             finishDrag()
+         }
+@@ -114,21 +123,20 @@
+     func finishDrag() {
+         guard isDragging else { return }
+         isDragging = false
+-        link?.isPaused = true
++        stopTimer()
+         align()
+     }
+ 
+     @objc func displayFrame() {
+-        guard let link, !link.isPaused else { return }
+-        link.isPaused = true
++        guard isDragging, timer != nil else { return }
++        stopTimer()
+         align()
+     }
+ 
+     func invalidate() {
+         if let monitor { NSEvent.removeMonitor(monitor) }
+         monitor = nil
+-        link?.invalidate()
+-        link = nil
++        stopTimer()
+         isDragging = false
+     }
+ }
+@@ -263,12 +271,14 @@
+         instructionLabel = instruction
+         update()
+         guard self.panel === panel else { return }
+-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+-            MainActor.assumeIsolated { self?.update() }
+-        }
++        // macOS 13 backport: use a main-run-loop selector timer instead of a block that calls
++        // MainActor.assumeIsolated (macOS 14-only).
++        let timer = Timer(timeInterval: interval, target: self, selector: #selector(periodicUpdate), userInfo: nil, repeats: true)
+         self.timer = timer
+         RunLoop.main.add(timer, forMode: .common)
+     }
++
++    @objc private func periodicUpdate() { update() }
+ 
+     func reportSettingsFailure() {
+         settingsOpenFailed = true
+--- a/Sources/CuaNative/WindowCapture.swift
++++ b/Sources/CuaNative/WindowCapture.swift
+@@ -1,6 +1,6 @@
+-// Public ScreenCaptureKit capture with one completion and no blocking wait on the main actor.
++// Window capture with one completion and no blocking wait on the main actor.
++// macOS 13 backport: CGWindowListCreateImage replaces the macOS 14-only SCScreenshotManager.
+ import Foundation
+-import ScreenCaptureKit
+ import CoreGraphics
+ import ImageIO
+ import UniformTypeIdentifiers
+@@ -86,62 +86,58 @@
+     private static func startSystemCapture(_ target: CaptureTarget, _ cancellation: CancellationLatch,
+         _ trace: ScreenshotTrace?, _ isCancelled: @escaping @Sendable () -> Bool,
+         _ finish: @escaping @Sendable (Result<CapturedPNG, NativeFailure>) -> Void) {
+-        trace?.mark("shareable-content.begin")
+-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
+-            trace?.mark("shareable-content.end")
++        // macOS 13 backport: this build uses CGWindowListCreateImage instead of the macOS 14-only
++        // SCScreenshotManager API. The window is identified by its WindowServer ID and verified
++        // against the AX process and point geometry immediately before the image is requested.
++        DispatchQueue.global(qos: .userInitiated).async {
++            trace?.mark("capture-image.begin")
+             if isCancelled() { finish(.failure(Self.cancelled())); return }
+-            guard let content else { finish(.failure(Self.captureFailure(error))); return }
+-            guard let window = content.windows.first(where: { $0.windowID == target.window.windowID && $0.owningApplication?.processID == target.process.pid }) else {
+-                finish(.failure(NativeFailure(code: "WINDOW_UNAVAILABLE", message: "Selected window is not available for capture"))); return
++            let windowID = target.window.windowID
++            let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]] ?? []
++            guard let row = rows.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }),
++                  let ownerPID = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
++                  ownerPID == target.process.pid else {
++                finish(.failure(NativeFailure(code: "WINDOW_UNAVAILABLE", message: "Selected window is not available for capture (it may be minimized or on another Space)")))
++                return
+             }
+-            do { try cancellation.check(); try NativePlatform.verify(target.process) }
++            let raw = row[kCGWindowBounds as String] as? [String: NSNumber] ?? [:]
++            let live = WindowBounds(x: raw["X"]?.doubleValue ?? 0, y: raw["Y"]?.doubleValue ?? 0,
++                                    width: raw["Width"]?.doubleValue ?? 0, height: raw["Height"]?.doubleValue ?? 0)
++            let expected = target.window.bounds
++            guard abs(live.x - expected.x) < 1, abs(live.y - expected.y) < 1,
++                  abs(live.width - expected.width) < 1, abs(live.height - expected.height) < 1 else {
++                finish(.failure(NativeFailure(code: "WINDOW_CHANGED", message: "Capture surface does not match the selected window point geometry")))
++                return
++            }
++            // A window on another Space may still be capturable. Attempt the capture and reject
++            // an unusable image below rather than failing solely on the on-screen flag.
++            do { try NativePlatform.verify(target.process) }
+             catch let error as NativeFailure { finish(.failure(error)); return }
+             catch { finish(.failure(Self.captureFailure(error))); return }
+-            trace?.mark("capture-config.begin")
+-            let filter = SCContentFilter(desktopIndependentWindow: window)
+-            let expected = target.window.bounds
+-            guard window.frame.origin.x == expected.x, window.frame.origin.y == expected.y,
+-                  window.frame.width == expected.width, window.frame.height == expected.height,
+-                  filter.contentRect.width == expected.width, filter.contentRect.height == expected.height else {
+-                finish(.failure(NativeFailure(code: "WINDOW_CHANGED", message: "Capture surface does not match the selected window point geometry"))); return
++            guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowID,
++                                                      [.boundsIgnoreFraming, .bestResolution]) else {
++                finish(.failure(NativeFailure(code: "WINDOW_UNAVAILABLE", message: "Window capture returned no image (the window may be minimized or on another Space)")))
++                return
+             }
+-            let configuration = SCStreamConfiguration()
+-            let scale = Double(filter.pointPixelScale)
+-            let width = (filter.contentRect.width * scale).rounded(.up)
+-            let height = (filter.contentRect.height * scale).rounded(.up)
+-            guard let pixelsWide = Int(exactly: width), let pixelsHigh = Int(exactly: height), pixelsWide > 0, pixelsHigh > 0 else {
+-                finish(.failure(NativeFailure(code: "NATIVE_ERROR", message: "Capture reported invalid pixel dimensions"))); return
++            trace?.mark("capture-image.end")
++            guard image.width > 0, image.height > 0, expected.width > 0, expected.height > 0,
++                  abs(Double(image.width) / Double(image.height) - expected.width / expected.height) < 0.02 else {
++                finish(.failure(NativeFailure(code: "WINDOW_CHANGED", message: "Capture image does not match the selected window geometry")))
++                return
+             }
+-            configuration.width = pixelsWide
+-            configuration.height = pixelsHigh
+-            configuration.showsCursor = false
+-            // Attached sheets can otherwise capture the entire document window scaled to the sheet's dimensions.
+-            if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
+-            configuration.ignoreShadowsSingleWindow = true
+-            configuration.ignoreGlobalClipSingleWindow = true
+-            trace?.mark("capture-config.end")
+-            trace?.mark("capture-image.begin")
+-            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
+-                trace?.mark("capture-image.end")
+-                if isCancelled() { finish(.failure(Self.cancelled())); return }
+-                guard let image else { finish(.failure(Self.captureFailure(error))); return }
+-                guard image.width == pixelsWide, image.height == pixelsHigh else {
+-                    finish(.failure(NativeFailure(code: "WINDOW_CHANGED", message: "Capture pixel dimensions changed from the selected window geometry"))); return
+-                }
+-                trace?.mark("png-encode.queued")
+-                encoder.async {
+-                    do {
+-                        if isCancelled() { finish(.failure(Self.cancelled())); return }
+-                        try cancellation.check()
+-                        trace?.mark("png-encode.begin")
+-                        let png = try autoreleasepool { try Self.encode(image) }
+-                        trace?.mark("png-encode.end")
+-                        if isCancelled() { finish(.failure(Self.cancelled())); return }
+-                        try cancellation.check()
+-                        finish(.success(png))
+-                    } catch let error as NativeFailure { finish(.failure(error)) }
+-                    catch { finish(.failure(Self.captureFailure(error))) }
+-                }
++            trace?.mark("png-encode.queued")
++            Self.encoder.async {
++                do {
++                    if isCancelled() { finish(.failure(Self.cancelled())); return }
++                    try cancellation.check()
++                    trace?.mark("png-encode.begin")
++                    let png = try autoreleasepool { try Self.encode(image) }
++                    trace?.mark("png-encode.end")
++                    if isCancelled() { finish(.failure(Self.cancelled())); return }
++                    try cancellation.check()
++                    finish(.success(png))
++                } catch let error as NativeFailure { finish(.failure(error)) }
++                  catch { finish(.failure(Self.captureFailure(error))) }
+             }
+         }
+     }
